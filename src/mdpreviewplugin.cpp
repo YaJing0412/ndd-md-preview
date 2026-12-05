@@ -97,6 +97,9 @@ static QString currentMarkdownPath(QWidget* pNotepad)
 
 // ---------------------------------------------------------------- 内嵌预览层
 
+// 每个文件各自记住“预览/编辑”模式
+static QSet<QString> s_editModeFiles;
+
 static const char* kCss = R"CSS(
 body { font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; font-size: 15px; line-height: 1.65; }
 h1, h2, h3, h4, h5, h6 { margin: 18px 0 8px; }
@@ -171,8 +174,9 @@ public:
 		connect(actOpen, &QAction::triggered, this, [this]() { exportAndOpen(); });
 		connect(actEdit, &QAction::triggered, this, [this]() {
 			m_userEditing = true;
+			s_editModeFiles.insert(m_path);
 			hideOverlay();
-			logLine(QLatin1String("overlay: switch to edit mode"));
+			logLine(QLatin1String("overlay: switch to edit mode") + m_path);
 		});
 
 		editor->installEventFilter(this);
@@ -417,14 +421,18 @@ static void pollTick()
 	if (isNewFile)
 	{
 		s_lastPath = path;
-		// 新打开/新切换的 md 文件：默认进入预览
-		s_preview->setUserEditing(false);
-		logLine(QLatin1String("poll: new md file, auto preview ") + path);
+		logLine(QLatin1String("poll: new md file ") + path);
 	}
+	// 每个文件各自记住“预览/编辑”模式：默认预览，用户选过编辑则保持编辑。
+	s_preview->setUserEditing(s_editModeFiles.contains(path));
 	if (!s_preview->userEditing())
 	{
 		s_preview->setPath(path);
 		s_preview->showOverlay();
+	}
+	else if (s_preview->isShown())
+	{
+		s_preview->hideOverlay();
 	}
 }
 
@@ -510,6 +518,8 @@ int NDD_PROC_MAIN(QWidget* pNotepad, const QString& strFileName,
 				QObject::connect(act, &QAction::triggered, menu, []() {
 					if (!s_preview.isNull())
 					{
+						const QString p = currentMarkdownPath(s_pMainNotepad);
+						s_editModeFiles.remove(p);
 						s_preview->setUserEditing(false);
 						pollTick();
 					}
