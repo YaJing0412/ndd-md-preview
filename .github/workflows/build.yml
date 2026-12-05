@@ -31,11 +31,12 @@ jobs:
         run: nmake
 
       - name: 列出产物
-        run: dir bin /s /b
+        continue-on-error: true
+        run: cmd /c "if exist bin (dir /s /b bin) else (echo NO-BIN & dir /s /b *.dll)"
 
       - name: 上传 DLL
         uses: actions/upload-artifact@v4
         with:
           name: mdpreview-x64
-          path: bin/**/*.dll
+          path: '**/*.dll'
           if-no-files-found: error
