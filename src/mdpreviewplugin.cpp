@@ -136,7 +136,7 @@ static QString markdownToHtml(const QString& markdown)
 		const QRegularExpressionMatch m = it.next();
 		result += html.midRef(last, m.capturedStart() - last);
 		const bool checked = m.captured(0).contains(QLatin1String("checked"));
-		result += checked ? QStringLiteral("\u2611") : QStringLiteral("\u2610");
+		result += checked ? QStringLiteral("\u2611\u00a0") : QStringLiteral("\u2610\u00a0");
 		last = m.capturedEnd();
 	}
 	result += html.midRef(last);
@@ -172,7 +172,8 @@ static QString decorateHtml(const QString& html)
 		out += seg;
 	}
 
-	// 2) blockquote 左侧竖线：Qt 不支持块级 border，用 1 行 2 列表格模拟
+	// 2) blockquote：Qt 不支持块级 border，改用单格表格模拟「灰色注释块」
+	//    （单元格背景与 padding 实测可靠，比用窄列画竖线稳定）
 	const QString openTag = QStringLiteral("<blockquote>");
 	const QString closeTag = QStringLiteral("</blockquote>");
 	QString result;
@@ -219,9 +220,8 @@ static QString decorateHtml(const QString& html)
 		}
 		const QString inner = out.mid(s + openTag.size(), end - s - openTag.size());
 		result += QStringLiteral(
-					"<table border=\"0\" cellspacing=\"0\" cellpadding=\"0\"><tr>"
-					"<td width=\"5\" bgcolor=\"#d1d9e0\"></td>"
-					"<td style=\"padding-left:14px;\">")
+					"<table border=\"0\" cellspacing=\"0\" cellpadding=\"0\" width=\"100%\"><tr>"
+					"<td style=\"padding:8px 14px; background-color:#f6f8fa; color:#59636e;\">")
 				  + decorateHtml(inner)
 				  + QStringLiteral("</td></tr></table>");
 		i = end + closeTag.size();
@@ -435,6 +435,7 @@ public:
 		m_path = path;
 		m_lastModified = QDateTime();
 		m_lastSize = -1;
+		m_resetScroll = true;
 		refresh(true);
 	}
 
@@ -628,7 +629,22 @@ public:
 		doc->setDefaultStyleSheet(QString::fromLatin1(kCss));
 		doc->setDocumentMargin(22);
 		doc->setBaseUrl(QUrl::fromLocalFile(fi.absolutePath() + QLatin1Char('/')));
+
+		// 同一文件刷新时保留阅读位置；幕新文件回到顶部
+		const int scroll = (m_browser->verticalScrollBar() != nullptr)
+							   ? m_browser->verticalScrollBar()->value() : 0;
+		const int target = m_resetScroll ? 0 : scroll;
+		m_resetScroll = false;
+
 		doc->setHtml(markdownToHtml(text));
+
+		QPointer<QTextBrowser> keep = m_browser;
+		QTimer::singleShot(0, m_browser, [keep, target]() {
+			if (!keep.isNull() && keep->verticalScrollBar() != nullptr)
+			{
+				keep->verticalScrollBar()->setValue(target);
+			}
+		});
 
 		QString hint = QStringLiteral("已渲染 · %1 字符").arg(text.size());
 		if (hasMermaid)
@@ -748,6 +764,7 @@ private:
 	QDateTime  m_lastModified;
 	qint64     m_lastSize = -1;
 	bool       m_logged = false;
+	bool       m_resetScroll = true;
 };
 // ---------------------------------------------------------------- 插件入口
 
