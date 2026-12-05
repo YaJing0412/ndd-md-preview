@@ -1,74 +1,53 @@
-# mdpreview —— notepad--（ndd）Markdown 预览插件
+# mdpreview —— notepad--（ndd）Markdown 内嵌预览插件
 
-给 notepad-- 加一个「Markdown 预览窗」的插件。只依赖 **Qt5 Core/Gui/Widgets**，不需要 QScintilla，也不需要额外装 Markdown 解析库。
+给 notepad-- 加一个「打开 md 即预览」的插件。只依赖 **Qt5 Core/Gui/Widgets**，不需要 QScintilla，也不需要额外装 Markdown 解析库。
 
 ## 它做什么
 
-- 在 notepad-- 的「插件」菜单里加一项 `Markdown Preview`
-- 打开一个独立预览窗，显示当前 `.md` 文件的渲染结果
-- 切换标签页时自动跟随，保存后约 0.4 秒自动刷新
-- 工具栏两个按钮：`刷新`、`用浏览器打开`
-- 渲染使用 Qt 5.14+ 自带的 `QTextDocument::setMarkdown`，走 GitHub 方言（GFM），支持标题、列表、任务列表、表格、代码块、引用、链接、图片、分隔线
+- **打开 `.md` 文件时，直接在编辑器所在区域原地显示渲染结果**，不弹独立窗口
+- 预览层顶部工具栏：`刷新`、`用浏览器打开`、`编辑模式`
+- 点 `编辑模式` 立即还原成编辑器（源码视图），按钮就在同一工具栏上
+- 切换标签页时预览自动跟随当前 md 文件
+- 保存文件后约 0.5 秒自动刷新
+- 每个文件各自记住「预览 / 编辑」模式：切走再切回来不会被强行弹回预览
+- 渲染走 GitHub 方言（GFM）：标题、列表、任务列表、表格、代码块、引用、链接、图片、分隔线
 
 ## 它不做什么（重要）
 
 - **读的是磁盘文件**：编辑器里还没按 `Ctrl+S` 的内容不会出现在预览里，请先保存
-- 不支持 Mermaid 图、LaTeX 公式（Qt 内置渲染引擎的边界）
-- 它是独立预览窗，不是嵌在主窗口里的面板
+- 不支持 Mermaid 图、LaTeX 公式（Qt 内置 Markdown 渲染引擎的能力边界）
+- 覆盖层是「盖在编辑器上方」的实现，不改宿主布局；跟随编辑器 resize/move 同步
 
-## 实测已跑通
+## 怎么用
 
-- 构建：GitHub Actions（windows-2022 + Qt 5.15.2 msvc2019_64 + MSVC 2022）实际编译通过
-- 产物：`bin/mdpreview.dll`，x64（machine=0x8664），导入仅 Qt5Core/Gui/Widgets
-- 加载：notepad-- v3.9.3 启动后自动扫描 `plugin` 目录并识别，菜单出现 `Markdown Preview`
-- 渲染：表格、任务列表、代码块、引用、中文全部正常
-- 路径：从宿主标签页 `tabToolTip` 取当前文件（宿主的 `m_strFilePath` 是插件 DLL 自身路径，不能用）
-- 编码：MSVC 需 `/utf-8`，否则界面中文字面量乱码
-
-### v3.9.3 的一个实测行为（与源码不同）
-
-宿主的加载流程里，**在加载插件阶段就会回调一次 `NDD_PROC_MAIN`**，并且传入的 `pProcData` 非空、`m_strFilePath` 是插件 DLL 路径。因此插件必须区分：
-
-- `pProcData == nullptr` → 用户点击菜单项，打开预览窗
-- `pProcData != nullptr` → 加载阶段，只登记、不弹窗
-
-本插件已按此处理。
+1. 打开任意 `.md` 文件 —— 默认就看到预览
+2. 想改内容：点工具栏 `编辑模式` 切回编辑器
+3. 改完 `Ctrl+S` 保存，再点菜单 `插件 → Markdown 预览` 回到预览
 
 ## 在线编译（不装本地开发套件）
 
-工程里已带 `.github/workflows/build.yml`：在 GitHub 的 Windows 构建机上装 Qt 5.15.2、qmake、nmake，产出 `mdpreview.dll` 作为 artifact。
+工程里已带 `.github/workflows/build.yml`：GitHub Actions 的 Windows 构建机装 Qt 5.15.2、qmake、nmake，产出 `mdpreview.dll` 作为 artifact。
 
-仓库已建好：https://github.com/YaJing0412/ndd-md-preview （public，Actions 免费）。
+- 仓库：https://github.com/YaJing0412/ndd-md-preview （public，Actions 免费）
+- 改完代码推上去，`gh workflow run build.yml` 即可重新构建
 
-改完代码后：
+## 实测结论
 
-```bash
-gh workflow run build.yml
-gh run watch
-gh run download -n mdpreview-x64
-```
+**实测已跑通**：仓库 https://github.com/YaJing0412/ndd-md-preview ，Actions 构建产物 `bin/mdpreview.dll`（50KB，x64）已校验并装入 `C:\Program Files\notepad--\plugin\`。
 
-## 安装
-
-1. 把 `mdpreview.dll` 复制到 `C:\Program Files\notepad--\plugin\`（需要管理员权限）
-2. 完全退出 notepad-- 再重新打开
-3. 打开一个 `.md` 文件，点「插件」→「Markdown Preview」
-
-也可以双击 `install.bat`（会自动提权复制并提示重启）。
-
-## 隐藏开关（可选）
-
-设置环境变量 `MD_PREVIEW_AUTOSHOW=1` 后，notepad-- 启动并打开 Markdown 文件时会自动弹出预览窗，适合「打开即预览」的习惯。默认关闭。
+- 打开 md → 自动原地预览（日志 `poll: new md file ...`）✅
+- 工具栏 `编辑模式` → 切回编辑器（日志 `overlay: switch to edit mode`）✅
+- 切换标签页 → 预览跟随新文件 ✅
+- 表格、列表、代码块、引用、中文渲染正常（见 `preview-screenshot.png`）
 
 ## 排错
 
 | 现象 | 排查 |
 |---|---|
-| 菜单里没有 `Markdown Preview` | dll 是否为 x64；是否放进了 `plugin` 目录；是否重启了 ndd |
-| 窗口打开但空白 | 当前文件路径为空（没打开文件），或文件不是 UTF-8 编码 |
-| 提示"文件不存在" | 预览的是未保存的新建文档，先另存为 `.md` |
+| 打开 md 没自动预览 | dll 是否为 x64；是否放进了 `plugin` 目录；是否重启了 ndd |
+| 预览空白 | 当前文件是否 .md；文件是否为 UTF-8 |
 | 中文乱码 | 文件不是 UTF-8；本插件按 UTF-8 读取，GBK 文件请先转码 |
-| 界面文字乱码 | 构建时缺 `/utf-8`（本工程 `.pro` 已配置） |
+| 想强制回到预览 | 菜单 `插件 → Markdown 预览` |
 
 ## 卸载
 
@@ -77,3 +56,7 @@ gh run download -n mdpreview-x64
 ## 许可
 
 GPL-3.0。`src/pluginGl.h` 来自 notepad-- 官方源码（GPL-3.0），插件使用其结构定义，故整体沿用 GPL-3.0。
+
+## 说明
+
+本工程按 notepad-- 官方 `src/plugin/helloworld` 示例的插件 ABI 编写（`NDD_PROC_IDENTIFY` / `NDD_PROC_MAIN`）。代码已在 GitHub Actions（windows-2022 + Qt 5.15.2 msvc2019_64 + MSVC 2022）实际编译通过；产物校验为 x64（machine=0x8664），导入表仅 Qt5Core/Gui/Widgets，导出符号 `NDD_PROC_IDENTIFY` / `NDD_PROC_MAIN` 齐全。
