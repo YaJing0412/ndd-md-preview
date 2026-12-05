@@ -104,9 +104,10 @@ h1 { font-size: 1.7em; } h2 { font-size: 1.45em; } h3 { font-size: 1.2em; }
 code, pre { font-family: Consolas, "Courier New", monospace; }
 pre, table { background: #f6f8fa; }
 pre { padding: 10px; white-space: pre-wrap; }
-table { border-collapse: collapse; }
+table { border-collapse: collapse; width: 100%; margin: 10px 0; }
 th, td { border: 1px solid #d0d7de; padding: 6px 10px; }
-blockquote { color: #55606c; border-left: 3px solid #d0d7de; margin-left: 0; padding-left: 12px; }
+th { background: #f0f3f6; }
+blockquote { color: #55606c; border-left: 3px solid #d0d7de; margin: 10px 0; padding-left: 12px; }
 a { color: #0969da; }
 hr { border: 0; border-top: 1px solid #d0d7de; }
 )CSS";
@@ -241,8 +242,15 @@ public:
 
 		QTextDocument* doc = m_browser->document();
 		doc->setDefaultStyleSheet(QString::fromLatin1(kCss));
+		doc->setDocumentMargin(18);
 #if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
-		doc->setMarkdown(text, QTextDocument::MarkdownDialectGitHub);
+		// Qt 的 setMarkdown 走 MarkdownImporter 直接建文档，不接受 defaultStyleSheet。
+		// 先导入到临时文档再取 HTML，用 setHtml 应用样式表。
+		QTextDocument tmp;
+		tmp.setMarkdown(text, QTextDocument::MarkdownDialectGitHub);
+		const QString html = tmp.toHtml();
+		doc->clear();
+		doc->setHtml(html);
 		m_status->setText(QStringLiteral("已渲染 · %1 字符 · %2")
 							  .arg(text.size())
 							  .arg(QDir::toNativeSeparators(m_path)));
