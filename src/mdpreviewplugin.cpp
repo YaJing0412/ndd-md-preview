@@ -1,5 +1,5 @@
 // mdpreviewplugin.cpp
-// notepad-- (ndd) Markdown 原地预览插件  v3.0
+// notepad-- (ndd) Markdown 原地预览插件  v3.0.0
 // 许可：GPL-3.0（使用了 notepad-- 的 pluginGl.h 结构定义）
 //
 // 设计要点：
@@ -903,7 +903,7 @@ bool NDD_PROC_IDENTIFY(NDD_PROC_DATA* pProcData)
 	}
 	pProcData->m_strPlugName = QStringLiteral("Markdown Preview");
 	pProcData->m_strComment  = QStringLiteral("打开 md 文件就地预览；支持整页/分屏/编辑三种模式，GitHub 风格排版");
-	pProcData->m_version     = QStringLiteral("v3.0");
+	pProcData->m_version     = QStringLiteral("v3.0.0");
 	pProcData->m_auther      = QStringLiteral("Loomy");
 	pProcData->m_menuType    = 0;
 
