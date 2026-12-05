@@ -109,6 +109,10 @@ static void mdOutputChunk(const MD_CHAR* text, MD_SIZE size, void* userdata)
 	static_cast<QString*>(userdata)->append(QString::fromUtf8(text, int(size)));
 }
 
+// Qt 富文本只接受元素选择器，也不会把 font-family 往下继承，
+// 行内代码底色和引用竖线这两处用内联标记补齐。
+static QString decorateHtml(const QString& html);
+
 // GitHub 方言：表格、任务列表、删除线、脚注、提示块、宽松自动链接。
 static QString markdownToHtml(const QString& markdown)
 {
@@ -136,6 +140,92 @@ static QString markdownToHtml(const QString& markdown)
 		last = m.capturedEnd();
 	}
 	result += html.midRef(last);
+	return decorateHtml(result);
+}
+
+// Qt 富文本只接受元素选择器，也不会把 font-family 往下继承，
+// 行内代码底色、引用左侧竖线两处用内联标记补齐（样式表无效的地方）。
+static QString decorateHtml(const QString& html)
+{
+	static const QRegularExpression preRe(
+		QStringLiteral("<pre[^>]*>.*?</pre>"),
+		QRegularExpression::DotMatchesEverythingOption | QRegularExpression::CaseInsensitiveOption);
+
+	// 1) <pre> 之外的 <code> 换成带等宽字体与底色的标签
+	const QString codeStyled = QStringLiteral(
+		"<code style=\"font-family:Consolas,'Courier New',monospace; background-color:#eff1f3;\">");
+	QString out;
+	int last = 0;
+	QRegularExpressionMatchIterator it = preRe.globalMatch(html);
+	while (it.hasNext())
+	{
+		const QRegularExpressionMatch m = it.next();
+		QString seg = html.mid(last, m.capturedStart() - last);
+		seg.replace(QStringLiteral("<code>"), codeStyled);
+		out += seg;
+		out += m.captured(0);
+		last = m.capturedEnd();
+	}
+	{
+		QString seg = html.mid(last);
+		seg.replace(QStringLiteral("<code>"), codeStyled);
+		out += seg;
+	}
+
+	// 2) blockquote 左侧竖线：Qt 不支持块级 border，用 1 行 2 列表格模拟
+	const QString openTag = QStringLiteral("<blockquote>");
+	const QString closeTag = QStringLiteral("</blockquote>");
+	QString result;
+	int i = 0;
+	while (true)
+	{
+		const int s = out.indexOf(openTag, i);
+		if (s < 0)
+		{
+			result += out.mid(i);
+			break;
+		}
+		result += out.mid(i, s - i);
+
+		int p = s + openTag.size();
+		int depth = 1;
+		int end = -1;
+		while (true)
+		{
+			const int so = out.indexOf(openTag, p);
+			const int sc = out.indexOf(closeTag, p);
+			if (sc < 0)
+			{
+				break;
+			}
+			if (so >= 0 && so < sc)
+			{
+				depth++;
+				p = so + openTag.size();
+				continue;
+			}
+			depth--;
+			p = sc + closeTag.size();
+			if (depth == 0)
+			{
+				end = sc;
+				break;
+			}
+		}
+		if (end < 0)
+		{
+			result += out.mid(s);
+			break;
+		}
+		const QString inner = out.mid(s + openTag.size(), end - s - openTag.size());
+		result += QStringLiteral(
+					"<table border=\"0\" cellspacing=\"0\" cellpadding=\"0\"><tr>"
+					"<td width=\"5\" bgcolor=\"#d1d9e0\"></td>"
+					"<td style=\"padding-left:14px;\">")
+				  + decorateHtml(inner)
+				  + QStringLiteral("</td></tr></table>");
+		i = end + closeTag.size();
+	}
 	return result;
 }
 
@@ -211,9 +301,11 @@ public:
 		QToolBar* bar = new QToolBar(overlay);
 		bar->setIconSize(QSize(16, 16));
 		bar->setStyleSheet(QStringLiteral(
-			"QToolBar { background: #f6f8fa; border-bottom: 1px solid #d1d9e0; spacing: 2px; padding: 2px; }"
-			"QToolButton { padding: 3px 10px; border: 1px solid transparent; border-radius: 5px; font-size: 12px; color: #1f2328; }"
-			"QToolButton:hover { background: #e7ebef; border-color: #d1d9e0; }"));
+			"QToolBar { background: #ffffff; border-bottom: 1px solid #d1d9e0; spacing: 4px; padding: 4px 6px; }"
+			"QToolButton { padding: 3px 11px; border: 1px solid #d1d9e0; border-radius: 6px; background: #f6f8fa;"
+			" font-size: 12px; color: #1f2328; }"
+			"QToolButton:hover { background: #eef1f4; }"
+			"QToolButton:checked { background: #0969da; color: #ffffff; border-color: #0969da; }"));
 
 		QAction* actEdit   = bar->addAction(QStringLiteral("编辑模式"));
 		QAction* actSplit  = bar->addAction(QStringLiteral("分屏"));
@@ -521,6 +613,7 @@ public:
 		const bool hasMermaid = text.contains(QLatin1String("```mermaid"), Qt::CaseInsensitive);
 
 		QTextDocument* doc = m_browser->document();
+		doc->setDefaultFont(QFont(QStringLiteral("Microsoft YaHei UI"), 10));
 		doc->setDefaultStyleSheet(QString::fromLatin1(kCss));
 		doc->setDocumentMargin(22);
 		doc->setBaseUrl(QUrl::fromLocalFile(fi.absolutePath() + QLatin1Char('/')));
