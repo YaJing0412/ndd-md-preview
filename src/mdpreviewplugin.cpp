@@ -144,6 +144,10 @@ public:
 		QAction* actReload = bar->addAction(QStringLiteral("刷新"));
 		QAction* actOpen = bar->addAction(QStringLiteral("用浏览器打开"));
 		QAction* actEdit = bar->addAction(QStringLiteral("编辑模式"));
+		if (QWidget* w = bar->widgetForAction(actEdit))
+		{
+			w->setAccessibleName(QStringLiteral("ndd-md-edit-mode"));
+		}
 
 		QTextBrowser* browser = new QTextBrowser(overlay);
 		browser->setOpenExternalLinks(true);
@@ -176,6 +180,8 @@ public:
 		m_overlay = overlay;
 		m_browser = browser;
 		m_status = status;
+		m_bar = bar;
+		m_actEdit = actEdit;
 	}
 
 	void setPath(const QString& path)
@@ -201,6 +207,20 @@ public:
 		}
 		m_overlay->show();
 		m_overlay->raise();
+		if (!m_loggedGeom && m_bar != nullptr)
+		{
+			m_loggedGeom = true;
+			if (QWidget* w = m_bar->widgetForAction(m_actEdit))
+			{
+				const QPoint gp = w->mapToGlobal(QPoint(0, 0));
+				logLine(QStringLiteral("overlay: editBtn global=%1,%2 size=%3x%4 overlay=%5,%6 %7x%8")
+						.arg(gp.x()).arg(gp.y())
+						.arg(w->width()).arg(w->height())
+						.arg(m_overlay->mapToGlobal(QPoint(0, 0)).x())
+						.arg(m_overlay->mapToGlobal(QPoint(0, 0)).y())
+						.arg(m_overlay->width()).arg(m_overlay->height()));
+			}
+		}
 	}
 
 	void hideOverlay()
@@ -275,6 +295,9 @@ public:
 		m_overlay.clear();
 		m_browser.clear();
 		m_status.clear();
+		m_bar.clear();
+		m_actEdit.clear();
+		m_loggedGeom = false;
 	}
 
 	QString path() const { return m_path; }
@@ -331,6 +354,9 @@ private:
 	QPointer<QWidget>      m_overlay;
 	QPointer<QTextBrowser> m_browser;
 	QPointer<QLabel>       m_status;
+	QPointer<QToolBar>     m_bar;
+	QPointer<QAction>      m_actEdit;
+	bool                   m_loggedGeom = false;
 	QString                m_path;
 	bool                   m_userEditing = false;
 	bool                   m_showOnShow = false;
