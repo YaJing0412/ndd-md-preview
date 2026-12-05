@@ -337,14 +337,21 @@ static std::function<QsciScintilla*()>   s_getCurEdit;
 static QTimer*                           s_pollTimer = nullptr;
 static QString                           s_lastPath;
 
+// 取当前标签页的编辑器控件。宿主每个标签页的 page 就是 ScintillaEditView。
+// 不用 getCurEdit()：加载阶段宿主传进来的回调可能是空的（实测）。
 static QWidget* currentEditorWidget()
 {
-	if (!s_getCurEdit)
+	QTabWidget* tabs = findEditTabs(s_pMainNotepad);
+	if (tabs == nullptr)
 	{
 		return nullptr;
 	}
-	QsciScintilla* p = s_getCurEdit();
-	return reinterpret_cast<QWidget*>(p);
+	QWidget* w = tabs->currentWidget();
+	if (w != nullptr && w->inherits("ScintillaEditView"))
+	{
+		return w;
+	}
+	return nullptr;
 }
 
 // 每 500ms 检查一次：当前标签页是否 Markdown、路径是否变化、内容是否变化。
@@ -440,6 +447,7 @@ int NDD_PROC_MAIN(QWidget* pNotepad, const QString& strFileName,
 
 	s_pMainNotepad = pNotepad;
 	s_getCurEdit = getCurEdit;
+	Q_UNUSED(s_getCurEdit)
 
 	if (s_preview.isNull())
 	{
