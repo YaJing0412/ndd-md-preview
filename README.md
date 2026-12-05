@@ -1,10 +1,22 @@
-# mdpreview —— notepad--（ndd）Markdown 预览插件 v3.0
+# mdpreview —— notepad--（ndd）Markdown 预览插件
+
+**当前版本：v3.0.0** ｜ [下载 DLL](https://github.com/YaJing0412/ndd-md-preview/releases/latest) ｜ [更新日志](CHANGELOG.md)
 
 打开 `.md` 文件就地显示渲染结果，支持**整页预览 / 左右分屏 / 切回编辑**三种模式，排版对齐 GitHub。
 
 - 只依赖 **Qt5 Core/Gui/Widgets**，不需要 QScintilla，不需要额外 Python/Node 运行时
 - Markdown 转 HTML 用 **[md4c](https://github.com/mity/md4c)**（MIT，GitHub 方言，与 GitHub 同源实现）
 - 样式取自 **[sindresorhus/github-markdown-css](https://github.com/sindresorhus/github-markdown-css)**（GitHub 网页实际使用的那套配色与字号）
+
+## 下载与安装
+
+1. 打开 [Releases](https://github.com/YaJing0412/ndd-md-preview/releases/latest)，下载 `mdpreview-v3.0.0-x64.dll`
+2. 改名为 `mdpreview.dll`，复制到 `C:\Program Files\notepad--\plugin\`（需要管理员权限）
+3. 重启 notepad--
+
+或者把 DLL 放进本仓库的 `bin/` 目录，双击 `install.bat`（会自动提权复制并提示重启）。
+
+> 要求 notepad-- 为 64 位插件版（v3.9.x 实测通过），宿主 Qt 版本 5.15.2。
 
 ## 三种模式
 
@@ -35,18 +47,25 @@
 
 - **不是所见即所得**：预览读的是**磁盘文件**，编辑器里未按 `Ctrl+S` 的内容不会出现在预览里
 - **Mermaid 图、LaTeX 公式画不出来**：Qt 富文本引擎不能执行 JavaScript，而 Mermaid 与 KaTeX 都是 JS 渲染器。当前版本会把 mermaid 代码块标成「仅显示源码」，公式显示原文
-  - 真要做图形渲染，需要换成 QtWebEngine（同一 Qt 版本要多带约 150MB 运行库），可以作为后续分支
+  - 真要做图形渲染，需要换成 QtWebEngine（同一 Qt 版本要多带约 150MB 运行库），可作为后续分支
 - 深色主题下预览区强制白底黑字（GitHub 浅色风格），不跟随宿主主题
+
+## 版本与更新日志
+
+完整历史见 [CHANGELOG.md](CHANGELOG.md)。
+
+| 版本 | 形态 | 渲染 |
+|---|---|---|
+| v3.0.0 | 原地 + 分屏（当前） | md4c + github-markdown-css |
+| v2.0.0 | 原地覆盖，不弹窗 | Qt `setMarkdown` |
+| v1.0.0 | 独立预览窗口 | Qt `setMarkdown` |
 
 ## 编译（GitHub Actions，无需本地开发套件）
 
 仓库自带 `.github/workflows/build.yml`：Windows 构建机安装 Qt 5.15.2 `win64_msvc2019_64`，`qmake` + `nmake` 产出 `mdpreview.dll`。
 
-```bash
-gh workflow run build.yml
-gh run watch
-gh run download -n mdpreview-x64   # 里面是 bin/mdpreview.dll
-```
+- **推 tag 自动发版**：`git push origin v3.0.0`（或 `gh api` 建 tag）会触发构建，并把 DLL 自动挂到同名 Release 上
+- 手动构建：`gh workflow run build.yml` → `gh run watch` → `gh run download -n mdpreview-x64`
 
 本地构建（可选，需要 Qt 5.15.2 MSVC2019 64 位）：
 
@@ -54,12 +73,6 @@ gh run download -n mdpreview-x64   # 里面是 bin/mdpreview.dll
 qmake mdpreview.pro CONFIG+=release
 nmake
 ```
-
-## 安装
-
-把 `mdpreview.dll` 放到 `C:\Program Files\notepad--\plugin\`（需要管理员权限），重启 notepad--。
-
-本目录的 `install.bat` 会自动提权复制并提示重启：把 `mdpreview.dll` 放到 `bin\` 下，双击即可。
 
 ## 实测记录（notepad-- v3.9.3 / Qt 5.15.2）
 
