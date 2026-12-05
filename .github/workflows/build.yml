@@ -30,9 +30,12 @@ jobs:
       - name: 编译
         run: nmake
 
+      - name: 列出产物
+        run: dir bin /s /b
+
       - name: 上传 DLL
         uses: actions/upload-artifact@v4
         with:
           name: mdpreview-x64
-          path: bin/mdpreview.dll
+          path: bin/**/*.dll
           if-no-files-found: error
