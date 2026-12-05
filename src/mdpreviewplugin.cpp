@@ -1,24 +1,20 @@
 // mdpreviewplugin.cpp
-// notepad-- (ndd) Markdown 预览插件
+// notepad-- (ndd) Markdown 内嵌预览插件
 // 许可：GPL-3.0（与 notepad-- 本体一致，因为使用了其 pluginGl.h 结构定义）
 //
 // 设计要点：
-// 1) 只依赖 Qt5 Core/Gui/Widgets，不依赖 QScintilla，编译最省事。
-// 2) 渲染使用 Qt 5.14+ 自带的 QTextDocument::setMarkdown（GFM 方言，支持表格）。
-// 3) 打开一个独立预览窗口，跟随当前标签页，保存后自动刷新。
-// 4) 宿主的 m_strFilePath 字段是"插件 DLL 路径"，不是当前编辑文件，
-//    因此当前文件路径一律从主窗口的 QTabWidget 取（tabToolTip 即文件全路径）。
-// 5) 兼容两种菜单注册形态：
-//    - m_menuType==0：宿主建平铺菜单项，点击时 pProcData==nullptr；
-//    - m_menuType==1：宿主建二级菜单并在加载时回调，此时把入口挂到 m_rootMenu。
-// 6) 启动/排障日志写入 %TEMP%\mdpreview.log。
+// 1) 只依赖 Qt5 Core/Gui/Widgets，不依赖 QScintilla 头文件。
+// 2) 打开 .md 文件时，在编辑器所在区域「原地」盖一层渲染预览（不弹独立窗）。
+// 3) 预览层顶部工具栏带「编辑模式」按钮，点击还原成编辑器。
+// 4) 渲染使用 Qt 5.14+ 自带的 QTextDocument::setMarkdown（GFM，支持表格）。
+// 5) 宿主的 m_strFilePath 是插件 DLL 路径，当前文件路径一律从标签页 tabToolTip 取。
+// 6) 覆盖层跟随编辑器 resize/move 同步几何，不修改宿主的布局。
 
 #include <QtWidgets>
-#include <QFileSystemWatcher>
 #include <functional>
 #include "pluginGl.h"
 
-class QsciScintilla; // 仅前向声明，避免引入 QScintilla 头文件
+class QsciScintilla;
 
 #if defined(Q_OS_WIN)
 #define NDD_EXPORT __declspec(dllexport)
@@ -54,8 +50,6 @@ static bool isMarkdownPath(const QString& path)
 		   || lower.endsWith(QLatin1String(".mdx"));
 }
 
-// 从宿主主窗口的标签页取当前编辑的 Markdown 文件全路径。
-// ndd 的 tabToolTip 存的就是文件绝对路径（见 ccnotepad.cpp setTabToolTip）。
 static QTabWidget* findEditTabs(QWidget* pNotepad)
 {
 	if (pNotepad == nullptr)
@@ -63,10 +57,6 @@ static QTabWidget* findEditTabs(QWidget* pNotepad)
 		return nullptr;
 	}
 	const QList<QTabWidget*> tabs = pNotepad->findChildren<QTabWidget*>();
-	if (tabs.isEmpty())
-	{
-		return nullptr;
-	}
 	for (QTabWidget* t : tabs)
 	{
 		if (t->objectName().contains(QLatin1String("editTabWidget"), Qt::CaseInsensitive))
@@ -74,7 +64,7 @@ static QTabWidget* findEditTabs(QWidget* pNotepad)
 			return t;
 		}
 	}
-	return tabs.first();
+	return tabs.isEmpty() ? nullptr : tabs.first();
 }
 
 static QString currentMarkdownPath(QWidget* pNotepad)
@@ -105,7 +95,7 @@ static QString currentMarkdownPath(QWidget* pNotepad)
 	return QString();
 }
 
-// ---------------------------------------------------------------- 预览窗口
+// ---------------------------------------------------------------- 内嵌预览层
 
 static const char* kCss = R"CSS(
 body { font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; font-size: 15px; line-height: 1.65; }
@@ -121,78 +111,116 @@ a { color: #0969da; }
 hr { border: 0; border-top: 1px solid #d0d7de; }
 )CSS";
 
-class MdPreviewWindow : public QWidget
+class MdInlinePreview : public QObject
 {
 public:
-	explicit MdPreviewWindow(QWidget* parent = nullptr)
-		: QWidget(parent)
-	{
-		setWindowTitle(QStringLiteral("Markdown Preview"));
-		resize(820, 900);
+	explicit MdInlinePreview(QObject* parent = nullptr) : QObject(parent) {}
 
-		QToolBar* bar = new QToolBar(this);
+	void attach(QWidget* editor)
+	{
+		if (m_editor == editor && !m_overlay.isNull())
+		{
+			return;
+		}
+		destroyOverlay();
+		m_editor = editor;
+		if (editor == nullptr)
+		{
+			return;
+		}
+		QWidget* host = editor->parentWidget();
+		if (host == nullptr)
+		{
+			return;
+		}
+
+		QWidget* overlay = new QWidget(host);
+		overlay->setObjectName(QLatin1String("nddMdOverlay"));
+		overlay->setAutoFillBackground(true);
+
+		QToolBar* bar = new QToolBar(overlay);
 		bar->setIconSize(QSize(16, 16));
 		QAction* actReload = bar->addAction(QStringLiteral("刷新"));
-		QAction* actOpenHtml = bar->addAction(QStringLiteral("用浏览器打开"));
+		QAction* actOpen = bar->addAction(QStringLiteral("用浏览器打开"));
+		QAction* actEdit = bar->addAction(QStringLiteral("编辑模式"));
 
-		m_browser = new QTextBrowser(this);
-		m_browser->setOpenExternalLinks(true);
+		QTextBrowser* browser = new QTextBrowser(overlay);
+		browser->setOpenExternalLinks(true);
+		browser->setFrameShape(QFrame::NoFrame);
 
-		m_status = new QLabel(this);
-		m_status->setContentsMargins(8, 4, 8, 6);
-		m_status->setStyleSheet(QStringLiteral("color:#66707a;"));
+		QLabel* status = new QLabel(overlay);
+		status->setContentsMargins(8, 4, 8, 6);
+		status->setStyleSheet(QStringLiteral("color:#66707a;"));
 
-		QVBoxLayout* lay = new QVBoxLayout(this);
+		QVBoxLayout* lay = new QVBoxLayout(overlay);
 		lay->setContentsMargins(0, 0, 0, 0);
 		lay->setSpacing(0);
 		lay->addWidget(bar);
-		lay->addWidget(m_browser, 1);
-		lay->addWidget(m_status);
+		lay->addWidget(browser, 1);
+		lay->addWidget(status);
+
+		overlay->setGeometry(editor->geometry());
+		overlay->hide();
 
 		connect(actReload, &QAction::triggered, this, [this]() { reload(); });
-		connect(actOpenHtml, &QAction::triggered, this, [this]() { exportAndOpen(); });
+		connect(actOpen, &QAction::triggered, this, [this]() { exportAndOpen(); });
+		connect(actEdit, &QAction::triggered, this, [this]() {
+			m_userEditing = true;
+			hideOverlay();
+			logLine(QLatin1String("overlay: switch to edit mode"));
+		});
 
-		m_watcher = new QFileSystemWatcher(this);
-		m_debounce = new QTimer(this);
-		m_debounce->setSingleShot(true);
-		m_debounce->setInterval(400);
-		connect(m_debounce, &QTimer::timeout, this, [this]() { reload(); });
-		connect(m_watcher, &QFileSystemWatcher::fileChanged, this,
-				[this](const QString&) { m_debounce->start(); });
+		editor->installEventFilter(this);
 
-		m_status->setText(QStringLiteral("等待打开 Markdown 文件…"));
+		m_overlay = overlay;
+		m_browser = browser;
+		m_status = status;
 	}
 
-	QString filePath() const { return m_path; }
-
-	void setFilePath(const QString& path)
+	void setPath(const QString& path)
 	{
-		if (path.isEmpty())
-		{
-			m_path.clear();
-			m_status->setText(QStringLiteral("当前没有打开 Markdown 文件"));
-			return;
-		}
 		if (m_path != path)
 		{
 			m_path = path;
-			if (!m_watcher->files().isEmpty())
-			{
-				m_watcher->removePaths(m_watcher->files());
-			}
-			setWindowTitle(QStringLiteral("Markdown Preview - ") + QFileInfo(path).fileName());
 		}
 		reload();
 	}
 
+	bool isShown() const { return !m_overlay.isNull() && m_overlay->isVisible(); }
+
+	void showOverlay()
+	{
+		if (m_overlay.isNull())
+		{
+			return;
+		}
+		if (!m_editor.isNull())
+		{
+			m_overlay->setGeometry(m_editor->geometry());
+		}
+		m_overlay->show();
+		m_overlay->raise();
+	}
+
+	void hideOverlay()
+	{
+		if (!m_overlay.isNull())
+		{
+			m_overlay->hide();
+		}
+	}
+
 	void reload()
 	{
+		if (m_browser.isNull() || m_status.isNull())
+		{
+			return;
+		}
 		if (m_path.isEmpty())
 		{
 			m_status->setText(QStringLiteral("当前没有打开 Markdown 文件"));
 			return;
 		}
-
 		QFile f(m_path);
 		if (!f.exists())
 		{
@@ -204,7 +232,6 @@ public:
 			m_status->setText(QStringLiteral("读取失败：") + f.errorString());
 			return;
 		}
-
 		QTextStream ts(&f);
 #if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
 		ts.setCodec("UTF-8");
@@ -214,7 +241,6 @@ public:
 
 		QTextDocument* doc = m_browser->document();
 		doc->setDefaultStyleSheet(QString::fromLatin1(kCss));
-
 #if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
 		doc->setMarkdown(text, QTextDocument::MarkdownDialectGitHub);
 		m_status->setText(QStringLiteral("已渲染 · %1 字符 · %2")
@@ -224,20 +250,61 @@ public:
 		doc->setPlainText(text);
 		m_status->setText(QStringLiteral("Qt 版本低于 5.14，仅显示纯文本"));
 #endif
-		// 让相对路径图片/链接能解析
 		doc->setBaseUrl(QUrl::fromLocalFile(QFileInfo(m_path).absolutePath() + QLatin1Char('/')));
 		m_browser->moveCursor(QTextCursor::Start);
+	}
 
-		if (!m_watcher->files().contains(m_path))
+	void destroyOverlay()
+	{
+		if (m_editor != nullptr)
 		{
-			m_watcher->addPath(m_path);
+			m_editor->removeEventFilter(this);
 		}
+		if (!m_overlay.isNull())
+		{
+			m_overlay->deleteLater();
+		}
+		m_overlay.clear();
+		m_browser.clear();
+		m_status.clear();
+	}
+
+	QString path() const { return m_path; }
+	bool userEditing() const { return m_userEditing; }
+	void setUserEditing(bool v) { m_userEditing = v; }
+
+protected:
+	bool eventFilter(QObject* obj, QEvent* ev) override
+	{
+		if (!m_editor.isNull() && obj == m_editor.data()
+			&& !m_overlay.isNull())
+		{
+			if (ev->type() == QEvent::Resize || ev->type() == QEvent::Move)
+			{
+				m_overlay->setGeometry(m_editor->geometry());
+			}
+			else if (ev->type() == QEvent::Hide)
+			{
+				// 切到其它标签页时把覆盖层一起收起来
+				m_overlay->hide();
+			}
+			else if (ev->type() == QEvent::Show)
+			{
+				if (m_showOnShow)
+				{
+					m_overlay->setGeometry(m_editor->geometry());
+					m_overlay->show();
+					m_overlay->raise();
+				}
+			}
+		}
+		return QObject::eventFilter(obj, ev);
 	}
 
 private:
 	void exportAndOpen()
 	{
-		if (m_path.isEmpty())
+		if (m_path.isEmpty() || m_browser.isNull())
 		{
 			return;
 		}
@@ -252,58 +319,72 @@ private:
 		}
 	}
 
-	QTextBrowser*       m_browser = nullptr;
-	QLabel*             m_status = nullptr;
-	QFileSystemWatcher* m_watcher = nullptr;
-	QTimer*             m_debounce = nullptr;
-	QString             m_path;
+	QPointer<QWidget>      m_editor;
+	QPointer<QWidget>      m_overlay;
+	QPointer<QTextBrowser> m_browser;
+	QPointer<QLabel>       m_status;
+	QString                m_path;
+	bool                   m_userEditing = false;
+	bool                   m_showOnShow = false;
 };
 
 // ---------------------------------------------------------------- 插件入口
 
-static NDD_PROC_DATA              s_procData;
-static QWidget*                   s_pMainNotepad = nullptr;
-static QPointer<MdPreviewWindow>  s_preview;
-static QPointer<QTabWidget>       s_tabs;
+static NDD_PROC_DATA                     s_procData;
+static QWidget*                          s_pMainNotepad = nullptr;
+static QPointer<MdInlinePreview>         s_preview;
+static std::function<QsciScintilla*()>   s_getCurEdit;
+static QTimer*                           s_pollTimer = nullptr;
+static QString                           s_lastPath;
 
-static void openPreview()
+static QWidget* currentEditorWidget()
 {
-	if (s_pMainNotepad == nullptr)
+	if (!s_getCurEdit)
 	{
-		logLine(QLatin1String("openPreview: main widget is null"));
-		return;
+		return nullptr;
 	}
-	if (s_preview.isNull())
-	{
-		s_preview = new MdPreviewWindow(s_pMainNotepad);
-		s_preview->setWindowFlag(Qt::Window, true);
-	}
-	const QString path = currentMarkdownPath(s_pMainNotepad);
-	logLine(QLatin1String("openPreview: path=") + path);
-	s_preview->setFilePath(path);
-	s_preview->show();
-	s_preview->raise();
-	s_preview->activateWindow();
+	QsciScintilla* p = s_getCurEdit();
+	return reinterpret_cast<QWidget*>(p);
 }
 
-// 主窗口标签页切换时，同步预览内容
-static void attachTabWatcher(QWidget* pNotepad)
+// 每 500ms 检查一次：当前标签页是否 Markdown、路径是否变化、内容是否变化。
+static void pollTick()
 {
-	QTabWidget* tabs = findEditTabs(pNotepad);
-	if (tabs == nullptr || s_tabs == tabs)
+	if (s_pMainNotepad == nullptr || s_preview.isNull())
 	{
 		return;
 	}
-	s_tabs = tabs;
-	QObject::connect(tabs, &QTabWidget::currentChanged, tabs, [pNotepad](int) {
-		if (s_preview.isNull() || !s_preview->isVisible())
+	QWidget* editor = currentEditorWidget();
+	if (editor == nullptr)
+	{
+		return;
+	}
+	s_preview->attach(editor);
+
+	const QString path = currentMarkdownPath(s_pMainNotepad);
+	if (path.isEmpty())
+	{
+		if (s_preview->isShown())
 		{
-			return;
+			s_preview->hideOverlay();
 		}
-		s_preview->setFilePath(currentMarkdownPath(pNotepad));
-	});
-	logLine(QLatin1String("attachTabWatcher: tabs=") + tabs->objectName()
-			+ QLatin1String(" count=") + QString::number(tabs->count()));
+		s_lastPath.clear();
+		return;
+	}
+
+	const bool isNewFile = (path != s_lastPath);
+	if (isNewFile)
+	{
+		s_lastPath = path;
+		// 新打开/新切换的 md 文件：默认进入预览
+		s_preview->setUserEditing(false);
+		logLine(QLatin1String("poll: new md file, auto preview ") + path);
+	}
+	if (!s_preview->userEditing())
+	{
+		s_preview->setPath(path);
+		s_preview->showOverlay();
+	}
 }
 
 #ifdef __cplusplus
@@ -327,11 +408,11 @@ bool NDD_PROC_IDENTIFY(NDD_PROC_DATA* pProcData)
 		logLine(QLatin1String("IDENTIFY: null NDD_PROC_DATA"));
 		return false;
 	}
-	pProcData->m_strPlugName = QStringLiteral("Markdown Preview");
-	pProcData->m_strComment  = QStringLiteral("Markdown 预览窗（GFM 渲染、保存后自动刷新）");
-	pProcData->m_version     = QStringLiteral("v1.1");
+	pProcData->m_strPlugName = QStringLiteral("Markdown Inline Preview");
+	pProcData->m_strComment  = QStringLiteral("Markdown 原地预览（GFM 渲染，工具栏切回编辑）");
+	pProcData->m_version     = QStringLiteral("v2.0");
 	pProcData->m_auther      = QStringLiteral("Loomy");
-	pProcData->m_menuType    = 0; // 0=平铺菜单项
+	pProcData->m_menuType    = 0;
 
 	logLine(QLatin1String("IDENTIFY: name=") + pProcData->m_strPlugName
 			+ QLatin1String(" menuType=") + QString::number(pProcData->m_menuType)
@@ -344,15 +425,12 @@ int NDD_PROC_MAIN(QWidget* pNotepad, const QString& strFileName,
 				  std::function<bool(int, void*)> pluginCallBack,
 				  NDD_PROC_DATA* pProcData)
 {
-	Q_UNUSED(getCurEdit)
 	Q_UNUSED(pluginCallBack)
 
-	logLine(QStringLiteral("MAIN: pProcData=%1 strFileName=%2 menuType=%3 filePath=%4 rootMenu=%5")
+	logLine(QStringLiteral("MAIN: pProcData=%1 strFileName=%2 menuType=%3")
 				.arg(pProcData ? QStringLiteral("non-null") : QStringLiteral("null"))
 				.arg(strFileName)
-				.arg(pProcData ? pProcData->m_menuType : -1)
-				.arg(pProcData ? pProcData->m_strFilePath : QString())
-				.arg((pProcData && pProcData->m_rootMenu) ? QStringLiteral("yes") : QStringLiteral("no")));
+				.arg(pProcData ? pProcData->m_menuType : -1));
 
 	if (pNotepad == nullptr)
 	{
@@ -361,11 +439,24 @@ int NDD_PROC_MAIN(QWidget* pNotepad, const QString& strFileName,
 	}
 
 	s_pMainNotepad = pNotepad;
-	attachTabWatcher(pNotepad);
+	s_getCurEdit = getCurEdit;
 
-	// 宿主在"加载阶段"回调：pProcData != nullptr。
-	// 这通常表示 m_menuType 被识别成 1（二级菜单模式）。
-	// 此时把入口挂到 m_rootMenu 上，并且不主动弹窗。
+	if (s_preview.isNull())
+	{
+		s_preview = new MdInlinePreview(pNotepad);
+	}
+
+	// 启动轮询（只创建一次）
+	if (s_pollTimer == nullptr)
+	{
+		s_pollTimer = new QTimer(pNotepad);
+		s_pollTimer->setInterval(500);
+		QObject::connect(s_pollTimer, &QTimer::timeout, pNotepad, []() { pollTick(); });
+		s_pollTimer->start();
+		logLine(QLatin1String("MAIN: poll timer started"));
+	}
+
+	// 加载阶段回调（pProcData != nullptr）：只挂菜单，不主动弹窗
 	if (pProcData != nullptr)
 	{
 		if (pProcData->m_rootMenu != nullptr)
@@ -373,24 +464,22 @@ int NDD_PROC_MAIN(QWidget* pNotepad, const QString& strFileName,
 			QMenu* menu = pProcData->m_rootMenu;
 			if (menu->actions().isEmpty())
 			{
-				QAction* act = menu->addAction(QStringLiteral("打开预览"));
-				QObject::connect(act, &QAction::triggered, menu, []() { openPreview(); });
+				QAction* act = menu->addAction(QStringLiteral("Markdown 预览"));
+				QObject::connect(act, &QAction::triggered, menu, []() {
+					if (!s_preview.isNull())
+					{
+						s_preview->setUserEditing(false);
+						pollTick();
+					}
+				});
 				logLine(QLatin1String("MAIN: added entry to root menu"));
 			}
-		}
-
-		// 隐藏开关：设置环境变量 MD_PREVIEW_AUTOSHOW=1 时，启动后自动弹出预览窗。
-		// 用于自动化测试，也给习惯“打开即预览”的人留一个口子。默认关闭。
-		if (qEnvironmentVariableIsSet("MD_PREVIEW_AUTOSHOW"))
-		{
-			logLine(QLatin1String("MAIN: autoshow enabled, schedule open"));
-			QTimer::singleShot(2000, pNotepad, []() { openPreview(); });
 		}
 		return 0;
 	}
 
-	// 用户点击菜单项（平铺模式），此时宿主传 nullptr
-	openPreview();
+	// 用户点击菜单项（平铺模式）：立即尝试显示预览
+	pollTick();
 	return 0;
 }
 
@@ -403,7 +492,7 @@ BOOL WINAPI DllMain(HINSTANCE hInst, DWORD fdwReason, LPVOID lpvReserved)
 	{
 		if (!s_preview.isNull())
 		{
-			delete s_preview.data();
+			s_preview->destroyOverlay();
 		}
 	}
 	return TRUE;
@@ -413,7 +502,7 @@ void onDllUnload(void)
 {
 	if (!s_preview.isNull())
 	{
-		delete s_preview.data();
+		s_preview->destroyOverlay();
 	}
 }
 #endif
