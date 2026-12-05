@@ -1,0 +1,38 @@
+name: build-mdpreview
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Qt 5.15.2 (MSVC 2019 x64)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '5.15.2'
+          arch: win64_msvc2019_64
+          cache: true
+
+      - name: 准备 MSVC 环境
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: qmake 生成工程
+        run: qmake mdpreview.pro CONFIG+=release
+
+      - name: 编译
+        run: nmake
+
+      - name: 上传 DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: mdpreview-x64
+          path: bin/mdpreview.dll
+          if-no-files-found: error
