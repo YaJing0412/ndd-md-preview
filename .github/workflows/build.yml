@@ -4,6 +4,10 @@ on:
   workflow_dispatch:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
+
+permissions:
+  contents: write
 
 jobs:
   windows:
@@ -40,3 +44,32 @@ jobs:
           name: mdpreview-x64
           path: '**/*.dll'
           if-no-files-found: error
+
+      # 推 tag（v3.0.0 这种）时，自动把 DLL 挂到同名 Release
+      - name: 发布 Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -e
+          ASSET="mdpreview-${TAG}-x64.dll"
+          cp bin/mdpreview.dll "$ASSET"
+          # 从 CHANGELOG.md 截取当前版本段落当 Release 说明
+          python - <<'PY' > notes.md
+          import os, re
+          tag = os.environ['TAG']
+          text = open('CHANGELOG.md', encoding='utf-8').read()
+          m = re.search(r'^## \[' + re.escape(tag) + r'\].*?(?=^## \[|^---)', text, re.S | re.M)
+          print(m.group(0).strip() if m else f'版本 {tag}，详见 CHANGELOG.md')
+          PY
+          echo "---- release notes ----"; cat notes.md
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" "$ASSET" \
+              --title "mdpreview ${TAG}" \
+              --notes-file notes.md \
+              --verify-tag
+          else
+            gh release upload "$TAG" "$ASSET" --clobber
+          fi
