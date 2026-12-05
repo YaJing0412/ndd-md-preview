@@ -1,18 +1,25 @@
 // mdpreviewplugin.cpp
-// notepad-- (ndd) Markdown 内嵌预览插件
-// 许可：GPL-3.0（与 notepad-- 本体一致，因为使用了其 pluginGl.h 结构定义）
+// notepad-- (ndd) Markdown 原地预览插件  v3.0
+// 许可：GPL-3.0（使用了 notepad-- 的 pluginGl.h 结构定义）
 //
 // 设计要点：
 // 1) 只依赖 Qt5 Core/Gui/Widgets，不依赖 QScintilla 头文件。
-// 2) 打开 .md 文件时，在编辑器所在区域「原地」盖一层渲染预览（不弹独立窗）。
-// 3) 预览层顶部工具栏带「编辑模式」按钮，点击还原成编辑器。
-// 4) 渲染使用 Qt 5.14+ 自带的 QTextDocument::setMarkdown（GFM，支持表格）。
-// 5) 宿主的 m_strFilePath 是插件 DLL 路径，当前文件路径一律从标签页 tabToolTip 取。
-// 6) 覆盖层跟随编辑器 resize/move 同步几何，不修改宿主的布局。
+// 2) Markdown → HTML 用 md4c（MIT，GitHub 方言，与 GitHub 同源），
+//    再由 QTextBrowser 渲染；这样 HTML 结构完全可控，CSS 不会被覆盖。
+// 3) 三种模式：
+//    - 预览：覆盖整个编辑器区域；
+//    - 分屏：只盖右半边，左半边继续编辑；
+//    - 编辑：隐藏预览，编辑器右上角浮出「预览 / 分屏」小按钮。
+// 4) 每个文件独立记住所处模式；菜单项总是强制切回预览。
+// 5) 样式取自 sindresorhus/github-markdown-css（GitHub 实际使用的那套）。
 
 #include <QtWidgets>
+#include <QDateTime>
+#include <QFileInfo>
 #include <functional>
+
 #include "pluginGl.h"
+#include "md4c-html.h"
 
 class QsciScintilla;
 
@@ -22,7 +29,7 @@ class QsciScintilla;
 #define NDD_EXPORT __attribute__((visibility("default")))
 #endif
 
-// ---------------------------------------------------------------- 工具函数
+// ---------------------------------------------------------------- 基础工具
 
 static void logLine(const QString& s)
 {
@@ -95,30 +102,88 @@ static QString currentMarkdownPath(QWidget* pNotepad)
 	return QString();
 }
 
-// ---------------------------------------------------------------- 内嵌预览层
+// ---------------------------------------------------------------- Markdown → HTML
 
-// 每个文件各自记住“预览/编辑”模式
-static QSet<QString> s_editModeFiles;
+static void mdOutputChunk(const MD_CHAR* text, MD_SIZE size, void* userdata)
+{
+	static_cast<QString*>(userdata)->append(QString::fromUtf8(text, int(size)));
+}
+
+// GitHub 方言：表格、任务列表、删除线、脚注、提示块、宽松自动链接。
+static QString markdownToHtml(const QString& markdown)
+{
+	const QByteArray input = markdown.toUtf8();
+	QString html;
+	const int rc = md_html(input.constData(), MD_SIZE(input.size()),
+						   &mdOutputChunk, &html,
+						   MD_DIALECT_GITHUB, MD_HTML_FLAG_SKIP_UTF8_BOM);
+	if (rc != 0)
+	{
+		return QStringLiteral("<p>（Markdown 解析失败）</p>");
+	}
+	// md4c 输出 <input type="checkbox" ...>，Qt 富文本画不出表单控件，换成字符。
+	static const QRegularExpression checkboxRe(QStringLiteral("<input[^>]*type=\"checkbox\"[^>]*>"),
+											   QRegularExpression::CaseInsensitiveOption);
+	QString result;
+	int last = 0;
+	QRegularExpressionMatchIterator it = checkboxRe.globalMatch(html);
+	while (it.hasNext())
+	{
+		const QRegularExpressionMatch m = it.next();
+		result += html.midRef(last, m.capturedStart() - last);
+		const bool checked = m.captured(0).contains(QLatin1String("checked"));
+		result += checked ? QStringLiteral("\u2611") : QStringLiteral("\u2610");
+		last = m.capturedEnd();
+	}
+	result += html.midRef(last);
+	return result;
+}
+
+// ---------------------------------------------------------------- 样式表
+// 取值来自 sindresorhus/github-markdown-css（github-markdown-light.css）：
+//   正文 #1f2328 / 15-16px，标题 600 字重，h1/h2 有 1px 下边框 #d1d9e0，
+//   code 背景 #eff1f3，pre 背景 #f6f8fa，表格单元格 1px #d1d9e0 边框 + 6px 13px 内边距，
+//   表头背景 #f6f8fa，blockquote 左侧 4px #d1d9e0 边框、文字 #59636e，链接 #0969da。
+// Qt 富文本只支持元素选择器，不支持 class/伪类，所以这里按元素下规则。
 
 static const char* kCss = R"CSS(
-body { font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; font-size: 15px; line-height: 1.65; }
-h1, h2, h3, h4, h5, h6 { margin: 18px 0 8px; }
-h1 { font-size: 1.7em; } h2 { font-size: 1.45em; } h3 { font-size: 1.2em; }
-code, pre { font-family: Consolas, "Courier New", monospace; }
-pre, table { background: #f6f8fa; }
-pre { padding: 10px; white-space: pre-wrap; }
-table { border-collapse: collapse; width: 100%; margin: 10px 0; }
-th, td { border: 1px solid #d0d7de; padding: 6px 10px; }
-th { background: #f0f3f6; }
-blockquote { color: #55606c; border-left: 3px solid #d0d7de; margin: 10px 0; padding-left: 12px; }
+body { font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; font-size: 15px; color: #1f2328; }
+p { margin-top: 0px; margin-bottom: 12px; }
+h1, h2, h3, h4, h5, h6 { font-weight: 600; margin-top: 24px; margin-bottom: 12px; }
+h1 { font-size: 30px; margin-top: 8px; padding-bottom: 6px; border-bottom: 1px solid #d1d9e0; }
+h2 { font-size: 22px; padding-bottom: 6px; border-bottom: 1px solid #d1d9e0; }
+h3 { font-size: 18px; }
+h4 { font-size: 15px; }
+h5 { font-size: 14px; }
+h6 { font-size: 13px; color: #59636e; }
+ul, ol { margin-top: 0px; margin-bottom: 12px; margin-left: 26px; }
+li { margin-top: 3px; margin-bottom: 3px; }
+code { font-family: Consolas, "Courier New", monospace; font-size: 13px; background-color: #eff1f3; }
+pre { font-family: Consolas, "Courier New", monospace; font-size: 13px; background-color: #f6f8fa; margin-top: 0px; margin-bottom: 14px; padding: 12px; }
+blockquote { color: #59636e; margin-top: 0px; margin-bottom: 14px; margin-left: 0px; border-left: 4px solid #d1d9e0; padding-left: 14px; }
+table { margin-top: 0px; margin-bottom: 16px; }
+th, td { border: 1px solid #d1d9e0; padding: 6px 13px; }
+th { font-weight: 600; background-color: #f6f8fa; }
 a { color: #0969da; }
-hr { border: 0; border-top: 1px solid #d0d7de; }
+hr { border-top: 1px solid #d1d9e0; margin-top: 22px; margin-bottom: 22px; }
+img { margin-top: 4px; margin-bottom: 4px; }
 )CSS";
 
-class MdInlinePreview : public QObject
+// ---------------------------------------------------------------- 预览层
+
+enum MdMode
+{
+	ModePreview = 0,
+	ModeSplit   = 1,
+	ModeEdit    = 2
+};
+
+class MdPreview : public QObject
 {
 public:
-	explicit MdInlinePreview(QObject* parent = nullptr) : QObject(parent) {}
+	explicit MdPreview(QObject* parent = nullptr) : QObject(parent) {}
+
+	// --- 生命周期 -------------------------------------------------
 
 	void attach(QWidget* editor)
 	{
@@ -126,7 +191,7 @@ public:
 		{
 			return;
 		}
-		destroyOverlay();
+		destroyWidgets();
 		m_editor = editor;
 		if (editor == nullptr)
 		{
@@ -141,24 +206,41 @@ public:
 		QWidget* overlay = new QWidget(host);
 		overlay->setObjectName(QLatin1String("nddMdOverlay"));
 		overlay->setAutoFillBackground(true);
+		overlay->setFocusPolicy(Qt::StrongFocus);
 
 		QToolBar* bar = new QToolBar(overlay);
 		bar->setIconSize(QSize(16, 16));
+		bar->setStyleSheet(QStringLiteral(
+			"QToolBar { background: #f6f8fa; border-bottom: 1px solid #d1d9e0; spacing: 2px; padding: 2px; }"
+			"QToolButton { padding: 3px 10px; border: 1px solid transparent; border-radius: 5px; font-size: 12px; color: #1f2328; }"
+			"QToolButton:hover { background: #e7ebef; border-color: #d1d9e0; }"));
+
+		QAction* actEdit   = bar->addAction(QStringLiteral("编辑模式"));
+		QAction* actSplit  = bar->addAction(QStringLiteral("分屏"));
+		actSplit->setCheckable(true);
+		bar->addSeparator();
 		QAction* actReload = bar->addAction(QStringLiteral("刷新"));
-		QAction* actOpen = bar->addAction(QStringLiteral("用浏览器打开"));
-		QAction* actEdit = bar->addAction(QStringLiteral("编辑模式"));
+		QAction* actOpen   = bar->addAction(QStringLiteral("用浏览器打开"));
+
 		if (QWidget* w = bar->widgetForAction(actEdit))
 		{
-			w->setAccessibleName(QStringLiteral("ndd-md-edit-mode"));
+			w->setAccessibleName(QStringLiteral("ndd-md-btn-edit"));
+		}
+		if (QWidget* w = bar->widgetForAction(actSplit))
+		{
+			w->setAccessibleName(QStringLiteral("ndd-md-btn-split"));
 		}
 
 		QTextBrowser* browser = new QTextBrowser(overlay);
 		browser->setOpenExternalLinks(true);
 		browser->setFrameShape(QFrame::NoFrame);
+		browser->viewport()->setAutoFillBackground(true);
+		browser->setStyleSheet(QStringLiteral("QTextBrowser { background: #ffffff; border: 0px; }"));
 
 		QLabel* status = new QLabel(overlay);
-		status->setContentsMargins(8, 4, 8, 6);
-		status->setStyleSheet(QStringLiteral("color:#66707a;"));
+		status->setContentsMargins(10, 3, 10, 5);
+		status->setStyleSheet(QStringLiteral(
+			"color: #59636e; background: #f6f8fa; border-top: 1px solid #d1d9e0; font-size: 11px;"));
 
 		QVBoxLayout* lay = new QVBoxLayout(overlay);
 		lay->setContentsMargins(0, 0, 0, 0);
@@ -167,17 +249,36 @@ public:
 		lay->addWidget(browser, 1);
 		lay->addWidget(status);
 
-		overlay->setGeometry(editor->geometry());
-		overlay->hide();
+		// 编辑模式下浮在编辑器右上角的小按钮
+		QWidget* pill = new QWidget(host);
+		pill->setObjectName(QLatin1String("nddMdPill"));
+		pill->setAttribute(Qt::WA_StyledBackground, true);
+		pill->setStyleSheet(QStringLiteral(
+			"QWidget#nddMdPill { background: transparent; }"
+			"QToolButton { background: rgba(31,35,40,0.80); color: #ffffff; border: 0px;"
+			" border-radius: 11px; padding: 3px 11px; font-size: 12px; }"
+			"QToolButton:hover { background: #0969da; }"));
+		QHBoxLayout* pl = new QHBoxLayout(pill);
+		pl->setContentsMargins(0, 0, 0, 0);
+		pl->setSpacing(5);
+		QToolButton* pillPreview = new QToolButton(pill);
+		pillPreview->setText(QStringLiteral("预览"));
+		pillPreview->setAccessibleName(QStringLiteral("ndd-md-pill-preview"));
+		QToolButton* pillSplit = new QToolButton(pill);
+		pillSplit->setText(QStringLiteral("分屏"));
+		pillSplit->setAccessibleName(QStringLiteral("ndd-md-pill-split"));
+		pl->addWidget(pillPreview);
+		pl->addWidget(pillSplit);
+		pill->hide();
 
-		connect(actReload, &QAction::triggered, this, [this]() { reload(); });
+		connect(actReload, &QAction::triggered, this, [this]() { refresh(true); });
 		connect(actOpen, &QAction::triggered, this, [this]() { exportAndOpen(); });
-		connect(actEdit, &QAction::triggered, this, [this]() {
-			m_userEditing = true;
-			s_editModeFiles.insert(m_path);
-			hideOverlay();
-			logLine(QLatin1String("overlay: switch to edit mode") + m_path);
+		connect(actEdit, &QAction::triggered, this, [this]() { requestMode(ModeEdit); });
+		connect(actSplit, &QAction::triggered, this, [this](bool checked) {
+			requestMode(checked ? ModeSplit : ModePreview);
 		});
+		connect(pillPreview, &QToolButton::clicked, this, [this]() { requestMode(ModePreview); });
+		connect(pillSplit, &QToolButton::clicked, this, [this]() { requestMode(ModeSplit); });
 
 		editor->installEventFilter(this);
 
@@ -186,70 +287,219 @@ public:
 		m_status = status;
 		m_bar = bar;
 		m_actEdit = actEdit;
+		m_actSplit = actSplit;
+		m_pill = pill;
+		m_pillPreview = pillPreview;
+		m_pillSplit = pillSplit;
+		m_lastMode = -1;
 	}
+
+	void destroyWidgets()
+	{
+		if (!m_editor.isNull())
+		{
+			m_editor->removeEventFilter(this);
+		}
+		if (!m_overlay.isNull())
+		{
+			m_overlay->deleteLater();
+		}
+		if (!m_pill.isNull())
+		{
+			m_pill->deleteLater();
+		}
+		m_overlay.clear();
+		m_browser.clear();
+		m_status.clear();
+		m_bar.clear();
+		m_actEdit.clear();
+		m_actSplit.clear();
+		m_pill.clear();
+		m_pillPreview.clear();
+		m_pillSplit.clear();
+		m_lastMode = -1;
+		m_logged = false;
+	}
+
+	// --- 状态 -----------------------------------------------------
 
 	void setPath(const QString& path)
 	{
-		if (m_path != path)
-		{
-			m_path = path;
-		}
-		reload();
-	}
-
-	bool isShown() const { return !m_overlay.isNull() && m_overlay->isVisible(); }
-
-	void showOverlay()
-	{
-		if (m_overlay.isNull())
+		if (m_path == path)
 		{
 			return;
 		}
-		if (!m_editor.isNull())
+		m_path = path;
+		m_lastModified = QDateTime();
+		m_lastSize = -1;
+		refresh(true);
+	}
+
+	int mode() const { return m_mode; }
+	QString path() const { return m_path; }
+
+	void setMode(int mode)
+	{
+		if (m_mode == mode && m_lastMode == mode)
 		{
-			m_overlay->setGeometry(m_editor->geometry());
+			return;
 		}
-		m_overlay->show();
-		m_overlay->raise();
-		if (!m_loggedGeom && m_bar != nullptr)
+		m_mode = mode;
+		applyMode();
+	}
+
+	void applyMode()
+	{
+		if (m_overlay.isNull() || m_editor.isNull())
 		{
-			m_loggedGeom = true;
-			if (QWidget* w = m_bar->widgetForAction(m_actEdit))
+			return;
+		}
+		const bool showOverlay = (m_mode != ModeEdit);
+		if (showOverlay)
+		{
+			applyGeometry();
+			if (!m_overlay->isVisible())
 			{
-				const QPoint gp = w->mapToGlobal(QPoint(0, 0));
-				logLine(QStringLiteral("overlay: editBtn global=%1,%2 size=%3x%4 overlay=%5,%6 %7x%8")
-						.arg(gp.x()).arg(gp.y())
-						.arg(w->width()).arg(w->height())
-						.arg(m_overlay->mapToGlobal(QPoint(0, 0)).x())
-						.arg(m_overlay->mapToGlobal(QPoint(0, 0)).y())
-						.arg(m_overlay->width()).arg(m_overlay->height()));
+				m_overlay->show();
+				if (m_mode == ModePreview)
+				{
+					m_overlay->setFocus(Qt::OtherFocusReason);
+				}
 			}
+			m_overlay->raise();
+		}
+		else
+		{
+			m_overlay->hide();
+		}
+		if (m_actSplit != nullptr)
+		{
+			const bool wasBlocked = m_actSplit->blockSignals(true);
+			m_actSplit->setChecked(m_mode == ModeSplit);
+			m_actSplit->setText(m_mode == ModeSplit ? QStringLiteral("整页")
+													: QStringLiteral("分屏"));
+			m_actSplit->blockSignals(wasBlocked);
+		}
+		if (!m_pill.isNull())
+		{
+			if (m_mode == ModeEdit && !m_path.isEmpty())
+			{
+				applyPillGeometry();
+				m_pill->show();
+				m_pill->raise();
+			}
+			else
+			{
+				m_pill->hide();
+			}
+		}
+		if (m_lastMode != m_mode)
+		{
+			m_lastMode = m_mode;
+			logLine(QStringLiteral("mode -> %1  %2")
+						.arg(modeName(m_mode), QDir::toNativeSeparators(m_path)));
 		}
 	}
 
-	void hideOverlay()
+	void hideAll()
 	{
 		if (!m_overlay.isNull())
 		{
 			m_overlay->hide();
 		}
+		if (!m_pill.isNull())
+		{
+			m_pill->hide();
+		}
+		m_lastMode = -1;
 	}
 
-	void reload()
+	void raiseAll()
 	{
+		if (!m_overlay.isNull() && m_overlay->isVisible())
+		{
+			m_overlay->raise();
+		}
+		if (!m_pill.isNull() && m_pill->isVisible())
+		{
+			m_pill->raise();
+		}
+	}
+
+	void applyGeometry()
+	{
+		if (m_overlay.isNull() || m_editor.isNull())
+		{
+			return;
+		}
+		QRect g = m_editor->geometry();
+		if (m_mode == ModeSplit)
+		{
+			const int half = g.width() / 2;
+			g.setLeft(g.left() + half);
+		}
+		m_overlay->setGeometry(g);
+		if (!m_logged)
+		{
+			m_logged = true;
+			logLine(QStringLiteral("overlay geom=%1,%2 %3x%4 mode=%5")
+						.arg(g.x()).arg(g.y()).arg(g.width()).arg(g.height()).arg(modeName(m_mode)));
+			if (m_pillPreview != nullptr)
+			{
+				const QPoint gp = m_pillPreview->mapToGlobal(QPoint(0, 0));
+				logLine(QStringLiteral("pill preview global=%1,%2 size=%3x%4")
+							.arg(gp.x()).arg(gp.y())
+							.arg(m_pillPreview->width()).arg(m_pillPreview->height()));
+			}
+		}
+	}
+
+	void applyPillGeometry()
+	{
+		if (m_pill.isNull() || m_editor.isNull())
+		{
+			return;
+		}
+		m_pill->adjustSize();
+		const QRect g = m_editor->geometry();
+		m_pill->move(g.right() - m_pill->width() - 14, g.top() + 10);
+	}
+
+	// --- 渲染 -----------------------------------------------------
+
+	void refreshIfChanged()
+	{
+		if (m_path.isEmpty())
+		{
+			return;
+		}
+		const QFileInfo fi(m_path);
+		if (!fi.exists())
+		{
+			return;
+		}
+		if (fi.lastModified() == m_lastModified && fi.size() == m_lastSize)
+		{
+			return;
+		}
+		refresh(true);
+	}
+
+	void refresh(bool force)
+	{
+		Q_UNUSED(force)
 		if (m_browser.isNull() || m_status.isNull())
 		{
 			return;
 		}
 		if (m_path.isEmpty())
 		{
-			m_status->setText(QStringLiteral("当前没有打开 Markdown 文件"));
 			return;
 		}
 		QFile f(m_path);
 		if (!f.exists())
 		{
-			m_status->setText(QStringLiteral("文件不存在：") + m_path);
+			m_status->setText(QStringLiteral("文件不存在：") + QDir::toNativeSeparators(m_path));
 			return;
 		}
 		if (!f.open(QIODevice::ReadOnly))
@@ -264,116 +514,145 @@ public:
 		const QString text = ts.readAll();
 		f.close();
 
+		const QFileInfo fi(m_path);
+		m_lastModified = fi.lastModified();
+		m_lastSize = fi.size();
+
+		const bool hasMermaid = text.contains(QLatin1String("```mermaid"), Qt::CaseInsensitive);
+
 		QTextDocument* doc = m_browser->document();
 		doc->setDefaultStyleSheet(QString::fromLatin1(kCss));
-		doc->setDocumentMargin(18);
-#if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
-		// Qt 的 setMarkdown 走 MarkdownImporter 直接建文档，不接受 defaultStyleSheet。
-		// 先导入到临时文档再取 HTML，用 setHtml 应用样式表。
-		QTextDocument tmp;
-		tmp.setMarkdown(text, QTextDocument::MarkdownDialectGitHub);
-		const QString html = tmp.toHtml();
-		doc->clear();
-		doc->setHtml(html);
-		m_status->setText(QStringLiteral("已渲染 · %1 字符 · %2")
-							  .arg(text.size())
-							  .arg(QDir::toNativeSeparators(m_path)));
-#else
-		doc->setPlainText(text);
-		m_status->setText(QStringLiteral("Qt 版本低于 5.14，仅显示纯文本"));
-#endif
-		doc->setBaseUrl(QUrl::fromLocalFile(QFileInfo(m_path).absolutePath() + QLatin1Char('/')));
-		m_browser->moveCursor(QTextCursor::Start);
+		doc->setDocumentMargin(22);
+		doc->setBaseUrl(QUrl::fromLocalFile(fi.absolutePath() + QLatin1Char('/')));
+		doc->setHtml(markdownToHtml(text));
+
+		QString hint = QStringLiteral("已渲染 · %1 字符").arg(text.size());
+		if (hasMermaid)
+		{
+			hint += QStringLiteral(" · 含 Mermaid 源码块（图形渲染需 WebEngine）");
+		}
+		hint += QStringLiteral(" · ") + QDir::toNativeSeparators(m_path);
+		setStatusText(hint);
 	}
 
-	void destroyOverlay()
-	{
-		if (m_editor != nullptr)
-		{
-			m_editor->removeEventFilter(this);
-		}
-		if (!m_overlay.isNull())
-		{
-			m_overlay->deleteLater();
-		}
-		m_overlay.clear();
-		m_browser.clear();
-		m_status.clear();
-		m_bar.clear();
-		m_actEdit.clear();
-		m_loggedGeom = false;
-	}
-
-	QString path() const { return m_path; }
-	bool userEditing() const { return m_userEditing; }
-	void setUserEditing(bool v) { m_userEditing = v; }
-
-protected:
-	bool eventFilter(QObject* obj, QEvent* ev) override
-	{
-		if (!m_editor.isNull() && obj == m_editor.data()
-			&& !m_overlay.isNull())
-		{
-			if (ev->type() == QEvent::Resize || ev->type() == QEvent::Move)
-			{
-				m_overlay->setGeometry(m_editor->geometry());
-			}
-			else if (ev->type() == QEvent::Hide)
-			{
-				// 切到其它标签页时把覆盖层一起收起来
-				m_overlay->hide();
-			}
-			else if (ev->type() == QEvent::Show)
-			{
-				if (m_showOnShow)
-				{
-					m_overlay->setGeometry(m_editor->geometry());
-					m_overlay->show();
-					m_overlay->raise();
-				}
-			}
-		}
-		return QObject::eventFilter(obj, ev);
-	}
-
-private:
 	void exportAndOpen()
 	{
 		if (m_path.isEmpty() || m_browser.isNull())
 		{
 			return;
 		}
-		const QString html = m_browser->document()->toHtml();
+		QFile src(m_path);
+		if (!src.open(QIODevice::ReadOnly))
+		{
+			return;
+		}
+		QTextStream ts(&src);
+#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
+		ts.setCodec("UTF-8");
+#endif
+		const QString body = markdownToHtml(ts.readAll());
+		src.close();
+
+		QString page = QStringLiteral(
+			"<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>%1</title>"
+			"<style>%2 .markdown-body{max-width:980px;margin:32px auto;padding:0 16px;}"
+			"</style></head><body><div class=\"markdown-body\">%3</div></body></html>")
+						   .arg(QFileInfo(m_path).fileName(),
+								QString::fromLatin1(kCss).replace(QLatin1Char('\n'), QLatin1Char(' ')),
+								body);
 		const QString out = QDir::tempPath() + QLatin1String("/ndd-md-preview.html");
 		QFile f(out);
 		if (f.open(QIODevice::WriteOnly | QIODevice::Truncate))
 		{
-			f.write(html.toUtf8());
+			f.write(page.toUtf8());
 			f.close();
 			QDesktopServices::openUrl(QUrl::fromLocalFile(out));
 		}
 	}
 
-	QPointer<QWidget>      m_editor;
-	QPointer<QWidget>      m_overlay;
-	QPointer<QTextBrowser> m_browser;
-	QPointer<QLabel>       m_status;
-	QPointer<QToolBar>     m_bar;
-	QPointer<QAction>      m_actEdit;
-	bool                   m_loggedGeom = false;
-	QString                m_path;
-	bool                   m_userEditing = false;
-	bool                   m_showOnShow = false;
-};
+	void setStatusText(const QString& s)
+	{
+		if (!m_status.isNull())
+		{
+			m_status->setText(s);
+		}
+	}
 
+	void requestMode(int mode)
+	{
+		if (onModeRequested)
+		{
+			onModeRequested(mode);
+		}
+	}
+
+	// --- 事件 -----------------------------------------------------
+
+protected:
+	bool eventFilter(QObject* obj, QEvent* ev) override
+	{
+		if (!m_editor.isNull() && obj == m_editor.data())
+		{
+			switch (ev->type())
+			{
+			case QEvent::Resize:
+			case QEvent::Move:
+				applyGeometry();
+				if (!m_pill.isNull() && m_pill->isVisible())
+				{
+					applyPillGeometry();
+				}
+				break;
+			case QEvent::Hide:
+				hideAll();
+				break;
+			default:
+				break;
+			}
+		}
+		return QObject::eventFilter(obj, ev);
+	}
+
+public:
+	std::function<void(int)> onModeRequested;
+
+private:
+	static QString modeName(int m)
+	{
+		switch (m)
+		{
+		case ModeSplit: return QStringLiteral("split");
+		case ModeEdit:  return QStringLiteral("edit");
+		default:        return QStringLiteral("preview");
+		}
+	}
+
+	QPointer<QWidget>       m_editor;
+	QPointer<QWidget>       m_overlay;
+	QPointer<QTextBrowser>  m_browser;
+	QPointer<QLabel>        m_status;
+	QPointer<QToolBar>      m_bar;
+	QPointer<QAction>       m_actEdit;
+	QPointer<QAction>       m_actSplit;
+	QPointer<QWidget>       m_pill;
+	QPointer<QToolButton>   m_pillPreview;
+	QPointer<QToolButton>   m_pillSplit;
+
+	QString    m_path;
+	int        m_mode = ModePreview;
+	int        m_lastMode = -1;
+	QDateTime  m_lastModified;
+	qint64     m_lastSize = -1;
+	bool       m_logged = false;
+};
 // ---------------------------------------------------------------- 插件入口
 
-static NDD_PROC_DATA                     s_procData;
-static QWidget*                          s_pMainNotepad = nullptr;
-static QPointer<MdInlinePreview>         s_preview;
-static std::function<QsciScintilla*()>   s_getCurEdit;
-static QTimer*                           s_pollTimer = nullptr;
-static QString                           s_lastPath;
+static NDD_PROC_DATA                  s_procData;
+static QWidget*                       s_pMainNotepad = nullptr;
+static QPointer<MdPreview>            s_preview;
+static QTimer*                        s_pollTimer = nullptr;
+static QString                        s_lastPath;
+static QHash<QString, int>            s_fileMode;   // 每个文件各自的模式
 
 // 取当前标签页的编辑器控件。宿主每个标签页的 page 就是 ScintillaEditView。
 // 不用 getCurEdit()：加载阶段宿主传进来的回调可能是空的（实测）。
@@ -392,15 +671,61 @@ static QWidget* currentEditorWidget()
 	return nullptr;
 }
 
-// 每 500ms 检查一次：当前标签页是否 Markdown、路径是否变化、内容是否变化。
+static void ensurePreview()
+{
+	if (!s_preview.isNull())
+	{
+		return;
+	}
+	s_preview = new MdPreview(s_pMainNotepad);
+	s_preview->onModeRequested = [](int m) {
+		const QString p = currentMarkdownPath(s_pMainNotepad);
+		if (p.isEmpty())
+		{
+			return;
+		}
+		s_fileMode[p] = m;
+		if (!s_preview.isNull())
+		{
+			s_preview->setMode(m);
+		}
+		logLine(QStringLiteral("user chose mode=%1 for %2").arg(m).arg(QDir::toNativeSeparators(p)));
+	};
+}
+
+static void forcePreview()
+{
+	const QString p = currentMarkdownPath(s_pMainNotepad);
+	if (!p.isEmpty())
+	{
+		s_fileMode[p] = ModePreview;
+	}
+	if (!s_preview.isNull())
+	{
+		s_preview->setMode(ModePreview);
+	}
+}
+
+// 每 500ms 检查一次：当前标签页是否 Markdown、路径是否变化、文件是否被改动。
 static void pollTick()
 {
-	if (s_pMainNotepad == nullptr || s_preview.isNull())
+	if (s_pMainNotepad == nullptr)
 	{
 		return;
 	}
 	QWidget* editor = currentEditorWidget();
 	if (editor == nullptr)
+	{
+		if (!s_preview.isNull())
+		{
+			s_preview->hideAll();
+		}
+		s_lastPath.clear();
+		return;
+	}
+
+	ensurePreview();
+	if (s_preview.isNull())
 	{
 		return;
 	}
@@ -409,31 +734,21 @@ static void pollTick()
 	const QString path = currentMarkdownPath(s_pMainNotepad);
 	if (path.isEmpty())
 	{
-		if (s_preview->isShown())
-		{
-			s_preview->hideOverlay();
-		}
+		s_preview->hideAll();
 		s_lastPath.clear();
 		return;
 	}
 
-	const bool isNewFile = (path != s_lastPath);
-	if (isNewFile)
+	if (path != s_lastPath)
 	{
 		s_lastPath = path;
-		logLine(QLatin1String("poll: new md file ") + path);
-	}
-	// 每个文件各自记住“预览/编辑”模式：默认预览，用户选过编辑则保持编辑。
-	s_preview->setUserEditing(s_editModeFiles.contains(path));
-	if (!s_preview->userEditing())
-	{
+		logLine(QLatin1String("poll: new md file ") + QDir::toNativeSeparators(path));
 		s_preview->setPath(path);
-		s_preview->showOverlay();
 	}
-	else if (s_preview->isShown())
-	{
-		s_preview->hideOverlay();
-	}
+
+	s_preview->refreshIfChanged();
+	s_preview->setMode(s_fileMode.value(path, int(ModePreview)));
+	s_preview->raiseAll();
 }
 
 #ifdef __cplusplus
@@ -457,9 +772,9 @@ bool NDD_PROC_IDENTIFY(NDD_PROC_DATA* pProcData)
 		logLine(QLatin1String("IDENTIFY: null NDD_PROC_DATA"));
 		return false;
 	}
-	pProcData->m_strPlugName = QStringLiteral("Markdown Inline Preview");
-	pProcData->m_strComment  = QStringLiteral("Markdown 原地预览（GFM 渲染，工具栏切回编辑）");
-	pProcData->m_version     = QStringLiteral("v2.0");
+	pProcData->m_strPlugName = QStringLiteral("Markdown Preview");
+	pProcData->m_strComment  = QStringLiteral("打开 md 文件就地预览；支持整页/分屏/编辑三种模式，GitHub 风格排版");
+	pProcData->m_version     = QStringLiteral("v3.0");
 	pProcData->m_auther      = QStringLiteral("Loomy");
 	pProcData->m_menuType    = 0;
 
@@ -475,6 +790,7 @@ int NDD_PROC_MAIN(QWidget* pNotepad, const QString& strFileName,
 				  NDD_PROC_DATA* pProcData)
 {
 	Q_UNUSED(pluginCallBack)
+	Q_UNUSED(getCurEdit)
 
 	logLine(QStringLiteral("MAIN: pProcData=%1 strFileName=%2 menuType=%3")
 				.arg(pProcData ? QStringLiteral("non-null") : QStringLiteral("null"))
@@ -488,13 +804,6 @@ int NDD_PROC_MAIN(QWidget* pNotepad, const QString& strFileName,
 	}
 
 	s_pMainNotepad = pNotepad;
-	s_getCurEdit = getCurEdit;
-	Q_UNUSED(s_getCurEdit)
-
-	if (s_preview.isNull())
-	{
-		s_preview = new MdInlinePreview(pNotepad);
-	}
 
 	// 启动轮询（只创建一次）
 	if (s_pollTimer == nullptr)
@@ -515,22 +824,15 @@ int NDD_PROC_MAIN(QWidget* pNotepad, const QString& strFileName,
 			if (menu->actions().isEmpty())
 			{
 				QAction* act = menu->addAction(QStringLiteral("Markdown 预览"));
-				QObject::connect(act, &QAction::triggered, menu, []() {
-					if (!s_preview.isNull())
-					{
-						const QString p = currentMarkdownPath(s_pMainNotepad);
-						s_editModeFiles.remove(p);
-						s_preview->setUserEditing(false);
-						pollTick();
-					}
-				});
+				QObject::connect(act, &QAction::triggered, menu, []() { forcePreview(); });
 				logLine(QLatin1String("MAIN: added entry to root menu"));
 			}
 		}
 		return 0;
 	}
 
-	// 用户点击菜单项（平铺模式）：立即尝试显示预览
+	// 用户点击菜单项（平铺模式）：强制切回预览
+	forcePreview();
 	pollTick();
 	return 0;
 }
@@ -544,7 +846,7 @@ BOOL WINAPI DllMain(HINSTANCE hInst, DWORD fdwReason, LPVOID lpvReserved)
 	{
 		if (!s_preview.isNull())
 		{
-			s_preview->destroyOverlay();
+			s_preview->destroyWidgets();
 		}
 	}
 	return TRUE;
@@ -554,7 +856,7 @@ void onDllUnload(void)
 {
 	if (!s_preview.isNull())
 	{
-		s_preview->destroyOverlay();
+		s_preview->destroyWidgets();
 	}
 }
 #endif
