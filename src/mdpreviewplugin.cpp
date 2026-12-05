@@ -297,6 +297,13 @@ public:
 		overlay->setObjectName(QLatin1String("nddMdOverlay"));
 		overlay->setAutoFillBackground(true);
 		overlay->setFocusPolicy(Qt::StrongFocus);
+		// 宿主可能是深色主题，预览区要强制成白底黑字，否则文字会被调色板漂白
+		QPalette opal = overlay->palette();
+		opal.setColor(QPalette::Window, QColor(0xff, 0xff, 0xff));
+		opal.setColor(QPalette::Base, QColor(0xff, 0xff, 0xff));
+		opal.setColor(QPalette::Text, QColor(0x1f, 0x23, 0x28));
+		opal.setColor(QPalette::WindowText, QColor(0x1f, 0x23, 0x28));
+		overlay->setPalette(opal);
 
 		QToolBar* bar = new QToolBar(overlay);
 		bar->setIconSize(QSize(16, 16));
@@ -326,8 +333,12 @@ public:
 		QTextBrowser* browser = new QTextBrowser(overlay);
 		browser->setOpenExternalLinks(true);
 		browser->setFrameShape(QFrame::NoFrame);
-		browser->viewport()->setAutoFillBackground(true);
-		browser->setStyleSheet(QStringLiteral("QTextBrowser { background: #ffffff; border: 0px; }"));
+		QPalette bpal = browser->palette();
+		bpal.setColor(QPalette::Base, QColor(0xff, 0xff, 0xff));
+		bpal.setColor(QPalette::Text, QColor(0x1f, 0x23, 0x28));
+		browser->setPalette(bpal);
+		browser->viewport()->setPalette(bpal);
+		browser->setStyleSheet(QStringLiteral("QTextBrowser { background: #ffffff; border: 0px; color: #1f2328; }"));
 
 		QLabel* status = new QLabel(overlay);
 		status->setContentsMargins(10, 3, 10, 5);
