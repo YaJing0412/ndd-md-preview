@@ -378,6 +378,14 @@ int NDD_PROC_MAIN(QWidget* pNotepad, const QString& strFileName,
 				logLine(QLatin1String("MAIN: added entry to root menu"));
 			}
 		}
+
+		// 隐藏开关：设置环境变量 MD_PREVIEW_AUTOSHOW=1 时，启动后自动弹出预览窗。
+		// 用于自动化测试，也给习惯“打开即预览”的人留一个口子。默认关闭。
+		if (qEnvironmentVariableIsSet("MD_PREVIEW_AUTOSHOW"))
+		{
+			logLine(QLatin1String("MAIN: autoshow enabled, schedule open"));
+			QTimer::singleShot(2000, pNotepad, []() { openPreview(); });
+		}
 		return 0;
 	}
 
