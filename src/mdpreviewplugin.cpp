@@ -151,23 +151,31 @@ static QString decorateHtml(const QString& html)
 		QStringLiteral("<pre[^>]*>.*?</pre>"),
 		QRegularExpression::DotMatchesEverythingOption | QRegularExpression::CaseInsensitiveOption);
 
+	// 0) Mermaid 代码块：Qt 富文本不能执行 JS，图是画不出来的，
+	//    先给一行明说明，避免看起来像「坏了」。
+	QString normalized = html;
+	normalized.replace(QStringLiteral("<pre><code class=\"language-mermaid\">"),
+					   QStringLiteral("<p style=\"color:#59636e; font-size:12px; margin-bottom:4px;\">"
+									  "Mermaid 图（当前仅显示源码，图形渲染需要 WebEngine）</p>"
+									  "<pre><code>"));
+
 	// 1) <pre> 之外的 <code> 换成带等宽字体与底色的标签
 	const QString codeStyled = QStringLiteral(
 		"<code style=\"font-family:Consolas,'Courier New',monospace; background-color:#eff1f3;\">");
 	QString out;
 	int last = 0;
-	QRegularExpressionMatchIterator it = preRe.globalMatch(html);
+	QRegularExpressionMatchIterator it = preRe.globalMatch(normalized);
 	while (it.hasNext())
 	{
 		const QRegularExpressionMatch m = it.next();
-		QString seg = html.mid(last, m.capturedStart() - last);
+		QString seg = normalized.mid(last, m.capturedStart() - last);
 		seg.replace(QStringLiteral("<code>"), codeStyled);
 		out += seg;
 		out += m.captured(0);
 		last = m.capturedEnd();
 	}
 	{
-		QString seg = html.mid(last);
+		QString seg = normalized.mid(last);
 		seg.replace(QStringLiteral("<code>"), codeStyled);
 		out += seg;
 	}
